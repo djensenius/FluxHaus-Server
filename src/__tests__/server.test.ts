@@ -1139,6 +1139,18 @@ describe('Server', () => {
       );
     });
 
+    it.each(['/mcp/memory/', '/MCP/Memory', '/Mcp/MEMORY/'])(
+      'challenges unauthenticated POST %s with the memory resource metadata (not CSRF 403)', async (path) => {
+        const res = await request(app).post(path).send({ jsonrpc: '2.0', id: 1, method: 'tools/list' }).expect(401);
+        expect(res.headers['www-authenticate']).toBe(MEMORY_CHALLENGE);
+      },
+    );
+
+    it.each(['/mcp/memory/other', '/mcp/memoryx'])('keeps CSRF protection on nearby path %s', async (path) => {
+      const res = await request(app).post(path).send({}).expect(403);
+      expect(res.body).toEqual({ message: 'Invalid or missing CSRF token' });
+    });
+
     it('requires credentials (CSRF-exempt) and rejects Basic auth', async () => {
       const res = await request(app).post('/mcp/memory').send({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
         .expect(401);
