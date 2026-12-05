@@ -48,6 +48,7 @@ import conversationSearchRouter from './routes/conversation-search.routes';
 import gt3Router from './routes/gt3.routes';
 import gt3PublicRouter from './routes/gt3-public.routes';
 import createMcpServer from './mcp-server';
+import createMcpMemoryServer, { mcpMemoryIdentity } from './mcp-memory-server';
 import { mcpAccessForUser } from './mcp-access';
 import { ConversationMessage, ProgressCallback, executeAICommand } from './ai-command';
 import { loadAndScheduleAll } from './scheduler';
@@ -297,7 +298,7 @@ export async function createServer(): Promise<Express> {
     }
     next();
   };
-  app.use(/^\/mcp\/?$/i, rejectInvalidMcpOrigin, mcpCors);
+  app.use(/^\/mcp(?:\/memory)?\/?$/i, rejectInvalidMcpOrigin, mcpCors);
 
   // Auth middleware
   app.use(authMiddleware);
@@ -1718,7 +1719,9 @@ export async function createServer(): Promise<Express> {
   // explicitly allowlisted to mitigate DNS rebinding against local/home MCP.
   // Origin/CORS (including OPTIONS) is handled once, before authentication.
   app.post('/mcp', async (req, res) => {
-    if (!req.user?.sub) {
+    // Memory-only credentials never reach the full MCP server (defense in
+    // depth; the auth middleware already refuses them here).
+    if (!req.user?.sub || req.user.mcpAccess === 'memory') {
       res.status(403).json({
         jsonrpc: '2.0',
         error: { code: -32000, message: 'Authentication required' },
@@ -1763,6 +1766,58 @@ export async function createServer(): Promise<Express> {
 
   // DELETE /mcp — not supported in stateless mode
   app.delete('/mcp', (_req, res) => {
+    res.status(405).set('Allow', 'POST').json({
+      jsonrpc: '2.0',
+      error: { code: -32000, message: 'Method not allowed in stateless mode' },
+      id: null,
+    });
+  });
+
+  // Memory-only MCP endpoint (stateless Streamable HTTP). Only memory-scoped
+  // credentials reach this handler; it exposes just the two personal memory
+  // tools, keyed to the authenticated subject. CSRF/Origin as for /mcp.
+  app.post('/mcp/memory', async (req, res) => {
+    const identity = req.user?.mcpAccess === 'memory' ? mcpMemoryIdentity(req.user) : null;
+    if (!identity) {
+      res.status(403).json({
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Authentication required' },
+        id: null,
+      });
+      return;
+    }
+    try {
+      const memoryTransport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+      });
+      const memoryServer = createMcpMemoryServer(allServices, identity);
+      res.on('close', () => {
+        memoryTransport.close();
+        memoryServer.close();
+      });
+      await memoryServer.connect(memoryTransport);
+      await memoryTransport.handleRequest(req, res, req.body);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unknown error';
+      if (!res.headersSent) {
+        res.status(500).json({
+          jsonrpc: '2.0',
+          error: { code: -32603, message },
+          id: null,
+        });
+      }
+    }
+  });
+
+  // GET/DELETE /mcp/memory — not supported in stateless mode
+  app.get('/mcp/memory', (_req, res) => {
+    res.status(405).set('Allow', 'POST').json({
+      jsonrpc: '2.0',
+      error: { code: -32000, message: 'Method not allowed in stateless mode' },
+      id: null,
+    });
+  });
+  app.delete('/mcp/memory', (_req, res) => {
     res.status(405).set('Allow', 'POST').json({
       jsonrpc: '2.0',
       error: { code: -32000, message: 'Method not allowed in stateless mode' },
