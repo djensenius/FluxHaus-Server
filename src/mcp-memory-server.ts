@@ -8,7 +8,7 @@
  * Ineligible users (personal memory off, issuer not allowed, Hindsight or
  * SESSION_SECRET not configured) still see both tools, but every call returns
  * a clear refusal without contacting Hindsight. Eligibility is re-checked on
- * every call.
+ * every call. Refusals, invalid input and backend failures set MCP `isError`.
  *
  * Never log memory content or queries here.
  */
@@ -18,10 +18,10 @@ import { z } from 'zod';
 import type { FluxHausServices } from './services';
 import type { AuthenticatedUser } from './types/auth';
 import {
-  executePersonalMemoryTool,
   isPersonalMemoryEligible,
   RECALL_PERSONAL_MEMORY_DESCRIPTION,
   RECALL_PERSONAL_MEMORY_QUERY_DESCRIPTION,
+  runPersonalMemoryTool,
   SAVE_PERSONAL_MEMORY_CONTENT_DESCRIPTION,
   SAVE_PERSONAL_MEMORY_DESCRIPTION,
 } from './personal-memory';
@@ -57,10 +57,12 @@ export default function createMcpMemoryServer(
   const run = async (name: string, args: Record<string, unknown>) => {
     const eligible = await isPersonalMemoryEligible(services, identity);
     memoryLogger.info({ tool: name, eligible }, 'MCP memory tool call');
-    const text = await executePersonalMemoryTool(name, args, services, identity.sub, eligible);
+    // Refusals, invalid input and backend failures are MCP errors; eligibility
+    // alone is permission, not success.
+    const { text, isError } = await runPersonalMemoryTool(name, args, services, identity.sub, eligible);
     return {
       content: [{ type: 'text' as const, text }],
-      ...(eligible ? {} : { isError: true }),
+      ...(isError ? { isError: true } : {}),
     };
   };
 

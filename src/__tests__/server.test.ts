@@ -935,6 +935,8 @@ describe('Server', () => {
     let keys: Awaited<ReturnType<typeof generateKeyPair>>;
     let hindsightCalls: { url: string; subject: string | null; body: string }[];
     let prefRows: Record<string, unknown>[];
+    let hindsightStatus: number;
+    let recallResults: { text: string; type: string }[];
 
     beforeAll(async () => {
       keys = await generateKeyPair('RS256');
@@ -971,6 +973,8 @@ describe('Server', () => {
       process.env.SESSION_SECRET = 'test-session-secret-strong';
       hindsightCalls = [];
       prefRows = [];
+      hindsightStatus = 200;
+      recallResults = [{ text: 'Prefers oolong tea', type: 'world' }];
       const actual = await vi.importActual<typeof import('../mcp-auth')>('../mcp-auth');
       vi.mocked(verifyMcpToken).mockImplementation(actual.verifyMcpToken);
       vi.mocked(getPool).mockReturnValue({
@@ -983,8 +987,10 @@ describe('Server', () => {
         if (requestOrigin === new URL(HINDSIGHT).origin) {
           const headers = new Headers(init?.headers);
           hindsightCalls.push({ url, subject: headers.get('X-Hindsight-Subject'), body: String(init?.body) });
-          const body = url.endsWith('/recall') ? { results: [{ text: 'Prefers oolong tea', type: 'world' }] } : {};
-          return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          const body = url.endsWith('/recall') ? { results: recallResults } : {};
+          return new Response(JSON.stringify(body), {
+            status: hindsightStatus, headers: { 'Content-Type': 'application/json' },
+          });
         }
         return new Response('{}', { status: 200 });
       });
@@ -1055,6 +1061,41 @@ describe('Server', () => {
       expect(hindsightCalls.length).toBeGreaterThanOrEqual(2);
       expect(new Set(hindsightCalls.map((c) => c.subject))).toEqual(new Set(['account-1']));
       expect(hindsightCalls.map((c) => c.url).join()).not.toContain('victim');
+    });
+
+    it('marks successful saves and empty recalls as success', async () => {
+      const auth = `Bearer ${await memoryToken()}`;
+      const save = await callTool(auth, 'save_personal_memory', { content: 'Likes hiking' });
+      expect(save.result.isError).toBeFalsy();
+      expect(save.result.content[0].text).toBe('Saved to personal memory.');
+      recallResults = [];
+      const recall = await callTool(auth, 'recall_personal_memory', { query: 'nothing here' });
+      expect(recall.result.isError).toBeFalsy();
+      expect(recall.result.content[0].text).not.toContain('<personal_memory_data>');
+    });
+
+    it.each([
+      ['over-long', 'x'.repeat(1001), /at most 1000/],
+      ['sensitive', 'My password is hunter2', /never contain credentials/],
+    ])('marks a refused %s save as an MCP error without calling Hindsight', async (_l, content, message) => {
+      const out = await callTool(`Bearer ${await memoryToken()}`, 'save_personal_memory', { content });
+      expect(out.result.isError).toBe(true);
+      expect(out.result.content[0].text).toMatch(message);
+      expect(hindsightCalls).toEqual([]);
+    });
+
+    it('marks Hindsight backend failures as MCP errors', async () => {
+      hindsightStatus = 500;
+      const auth = `Bearer ${await memoryToken()}`;
+      for (const [name, args] of [
+        ['save_personal_memory', { content: 'Likes hiking' }], ['recall_personal_memory', { query: 'tea' }],
+      ] as const) {
+        // eslint-disable-next-line no-await-in-loop
+        const out = await callTool(auth, name, args);
+        expect(out.result.isError).toBe(true);
+        expect(out.result.content[0].text).toMatch(/^Personal memory is unavailable right now/);
+      }
+      expect(hindsightCalls.length).toBeGreaterThan(0);
     });
 
     it('keeps two users isolated by token subject', async () => {
