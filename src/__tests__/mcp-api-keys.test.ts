@@ -6,6 +6,7 @@ import {
 
 vi.mock('../db', () => ({
   getPool: vi.fn(),
+  getMcpKeyScopeMigrationStatus: vi.fn().mockReturnValue('ready'),
 }));
 
 vi.mock('../logger', () => ({

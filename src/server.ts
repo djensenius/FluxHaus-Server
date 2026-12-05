@@ -20,7 +20,7 @@ import createClimatePlacementRouter from './routes/climate-placement.routes';
 import { ClimatePlacementService } from './climate-placement-service';
 import createCarAnalyticsRouter from './routes/car-analytics.routes';
 import {
-  closePool, getPool, initDatabase, initPool,
+  closePool, getMcpKeyScopeMigrationStatus, getPool, initDatabase, initPool,
 } from './db';
 import { closeClient as closeInflux, flushWrites, initInflux } from './influx';
 import HomeAssistantRobot from './homeassistant-robot';
@@ -222,6 +222,14 @@ export async function createServer(): Promise<Express> {
       } catch {
         services.postgres = 'down';
         overallStatus = 'unhealthy';
+      }
+      // Memory-scoped MCP API keys need the widened scope constraint.
+      const memoryKeys = getMcpKeyScopeMigrationStatus();
+      if (memoryKeys === 'failed') {
+        services.mcp_memory_keys = 'down';
+        if (overallStatus === 'healthy') overallStatus = 'degraded';
+      } else if (memoryKeys === 'ready') {
+        services.mcp_memory_keys = 'up';
       }
     } else {
       services.postgres = 'not_configured';

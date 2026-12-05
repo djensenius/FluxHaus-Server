@@ -47,6 +47,7 @@ vi.mock('../db', () => ({
   initDatabase: vi.fn(),
   closePool: vi.fn(),
   getPool: vi.fn().mockReturnValue(null),
+  getMcpKeyScopeMigrationStatus: vi.fn().mockReturnValue('pending'),
 }));
 vi.mock('../influx', () => ({
   initInflux: vi.fn(),

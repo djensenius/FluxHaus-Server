@@ -364,14 +364,88 @@ export async function initDatabase(): Promise<void> {
         created_by_sub TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_mcp_api_keys_owner ON mcp_api_keys (owner_sub, created_at DESC);
-      ALTER TABLE mcp_api_keys DROP CONSTRAINT IF EXISTS mcp_api_keys_scope_check;
-      ALTER TABLE mcp_api_keys ADD CONSTRAINT mcp_api_keys_scope_check
-        CHECK (scope IN ('read', 'full', 'memory'));
     `);
     dbLogger.info('Database tables initialized');
   } catch (err) {
     dbLogger.error({ err }, 'Failed to initialize database tables');
   }
+  // Separate from the multi-statement init above (one implicit transaction),
+  // so a failed or blocked upgrade never rolls back table creation.
+  await upgradeMcpApiKeyScopeConstraint(pool);
+}
+
+export type McpKeyScopeMigrationStatus = 'pending' | 'ready' | 'failed';
+
+let mcpKeyScopeMigration: McpKeyScopeMigrationStatus = 'pending';
+
+/** Whether the mcp_api_keys scope constraint permits `memory` keys. */
+export function getMcpKeyScopeMigrationStatus(): McpKeyScopeMigrationStatus {
+  return mcpKeyScopeMigration;
+}
+
+/** Upper bound on waiting for the table lock; never block startup indefinitely. */
+export const MCP_KEY_SCOPE_LOCK_TIMEOUT = '5s';
+
+const SCOPE_CONSTRAINT_DEF_SQL = `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint
+  WHERE conrelid = 'mcp_api_keys'::regclass AND conname = 'mcp_api_keys_scope_check'`;
+
+function permitsMemory(rows: { def?: unknown }[]): boolean {
+  return rows.some((r) => typeof r.def === 'string' && r.def.includes("'memory'"));
+}
+
+/**
+ * Widen tables created before the `memory` key scope existed. Idempotent: a
+ * constraint that already permits `memory` is left untouched (no lock). The
+ * upgrade takes the table lock with a bounded wait, adds the widened
+ * constraint NOT VALID (no scan under the exclusive lock) and validates it
+ * separately. Failure is logged and reported via the migration status.
+ */
+export async function upgradeMcpApiKeyScopeConstraint(db: Pool): Promise<McpKeyScopeMigrationStatus> {
+  let client;
+  try {
+    const current = await db.query(SCOPE_CONSTRAINT_DEF_SQL);
+    if (permitsMemory(current.rows)) {
+      mcpKeyScopeMigration = 'ready';
+      return mcpKeyScopeMigration;
+    }
+    client = await db.connect();
+    await client.query('BEGIN');
+    try {
+      await client.query(`SET LOCAL lock_timeout = '${MCP_KEY_SCOPE_LOCK_TIMEOUT}'`);
+      await client.query('LOCK TABLE mcp_api_keys IN ACCESS EXCLUSIVE MODE');
+      const locked = await client.query(SCOPE_CONSTRAINT_DEF_SQL);
+      if (!permitsMemory(locked.rows)) {
+        await client.query('ALTER TABLE mcp_api_keys DROP CONSTRAINT IF EXISTS mcp_api_keys_scope_check');
+        await client.query(`ALTER TABLE mcp_api_keys ADD CONSTRAINT mcp_api_keys_scope_check
+          CHECK (scope IN ('read', 'full', 'memory')) NOT VALID`);
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    }
+    mcpKeyScopeMigration = 'ready';
+    dbLogger.info('mcp_api_keys scope constraint upgraded to permit memory keys');
+  } catch (err) {
+    mcpKeyScopeMigration = 'failed';
+    dbLogger.error({ err }, 'mcp_api_keys scope upgrade failed — memory-scoped MCP API keys are unavailable');
+    client?.release();
+    return mcpKeyScopeMigration;
+  }
+  // The widened constraint is already enforced for new rows; validation only
+  // marks existing rows checked and takes a weaker lock.
+  try {
+    await client.query('BEGIN');
+    await client.query(`SET LOCAL lock_timeout = '${MCP_KEY_SCOPE_LOCK_TIMEOUT}'`);
+    await client.query('ALTER TABLE mcp_api_keys VALIDATE CONSTRAINT mcp_api_keys_scope_check');
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    dbLogger.warn({ err }, 'mcp_api_keys scope constraint validation deferred');
+  } finally {
+    client.release();
+  }
+  return mcpKeyScopeMigration;
 }
 
 export async function closePool(): Promise<void> {

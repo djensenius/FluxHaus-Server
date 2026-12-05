@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { getPool } from './db';
+import { getMcpKeyScopeMigrationStatus, getPool } from './db';
 import logger from './logger';
 
 const keysLogger = logger.child({ subsystem: 'mcp-api-keys' });
@@ -151,6 +151,9 @@ export function normalizeMcpKeyIssuer(issuer?: string | null): string | null {
 export async function createMcpApiKey(input: CreateMcpApiKeyInput): Promise<{ key: string; record: McpApiKey }> {
   const pool = getPool();
   if (!pool) throw new Error('Database not available');
+  if (input.scope === 'memory' && getMcpKeyScopeMigrationStatus() === 'failed') {
+    throw new Error('memory-scoped MCP API keys are unavailable: mcp_api_keys schema upgrade failed');
+  }
   const { key, publicId } = generateMcpApiKey();
   const result = await pool.query(
     `INSERT INTO mcp_api_keys
