@@ -141,7 +141,6 @@ async function authenticateMcpMemory(req: Request, res: Response, next: NextFunc
         method: req.method,
         userAgent: req.headers['user-agent'],
         clientIP: req.ip,
-        tokenHashPrefix: createHash('sha256').update(token).digest('hex').slice(0, 12),
       },
       'MCP memory bearer token rejected',
     );

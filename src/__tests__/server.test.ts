@@ -978,8 +978,9 @@ describe('Server', () => {
       } as never);
       vi.mocked(global.fetch).mockImplementation(async (input: string | URL | Request, init?: RequestInit) => {
         const url = String(input instanceof Request ? input.url : input);
-        if (url.startsWith(origin)) return realFetch(input, init);
-        if (url.startsWith(HINDSIGHT)) {
+        const requestOrigin = new URL(url).origin;
+        if (requestOrigin === origin) return realFetch(input, init);
+        if (requestOrigin === new URL(HINDSIGHT).origin) {
           const headers = new Headers(init?.headers);
           hindsightCalls.push({ url, subject: headers.get('X-Hindsight-Subject'), body: String(init?.body) });
           const body = url.endsWith('/recall') ? { results: [{ text: 'Prefers oolong tea', type: 'world' }] } : {};

@@ -342,6 +342,10 @@ describe('authMiddleware', () => {
       expect(verifyMcpToken).not.toHaveBeenCalled();
       expect(validateBearerToken).not.toHaveBeenCalled();
       expect(next).not.toHaveBeenCalled();
+      const rejection = authLog.warn.mock.calls.find(([, msg]) => msg === 'MCP memory bearer token rejected');
+      expect(rejection?.[0]).toMatchObject({ route: '/mcp/memory' });
+      expect(rejection?.[0]).not.toHaveProperty('tokenHashPrefix');
+      expect(JSON.stringify(authLog.warn.mock.calls)).not.toContain('mcp-token');
     });
 
     it('returns 403 insufficient_scope with the memory scope', async () => {
