@@ -228,6 +228,7 @@ describe('MCP auth token verification', () => {
           await accessToken({ scope: 'fluxhaus:mcp fluxhaus:memory' }), // memory scope, MCP audience
           await memoryToken({ iss: 'https://synthbook.example/issuer/' }),
           await memoryToken({ aud: 'https://haus.example.com/mcp/memory/' }),
+          await memoryToken({ aud: 'claude-memory-client-id' }), // ordinary ID token from the memory provider
           await memoryToken({}, otherKeys.privateKey),
           proxy,
         ];

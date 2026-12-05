@@ -13,7 +13,7 @@ import IndoorClimate, { ThermostatControlError } from '../indoor-climate';
 import transcribeAudio from '../stt';
 import synthesizeSpeech from '../tts';
 import { executeAICommand } from '../ai-command';
-import { getPool } from '../db';
+import { getMcpKeyScopeMigrationStatus, getPool } from '../db';
 import { validateBearerToken } from '../middleware/oidc.middleware';
 import { verifyMcpToken } from '../mcp-auth';
 import { validateMcpApiKey } from '../mcp-api-keys';
@@ -657,6 +657,14 @@ describe('Server', () => {
     expect(response.body).toHaveProperty('status');
     expect(response.body).toHaveProperty('version');
     expect(response.body).toHaveProperty('services');
+  });
+
+  it('reports degraded health when the memory key scope upgrade failed', async () => {
+    (getPool as vi.Mock).mockReturnValueOnce({ query: vi.fn().mockResolvedValue({ rows: [] }) });
+    (getMcpKeyScopeMigrationStatus as vi.Mock).mockReturnValueOnce('failed');
+    const response = await request(app).get('/health');
+    expect(response.body.status).toBe('degraded');
+    expect(response.body.services).toMatchObject({ postgres: 'up', mcp_memory_keys: 'down' });
   });
 
   it('should fetch schedule', async () => {

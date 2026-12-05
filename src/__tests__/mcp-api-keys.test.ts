@@ -1,4 +1,4 @@
-import { getPool } from '../db';
+import { getMcpKeyScopeMigrationStatus, getPool } from '../db';
 import {
   createMcpApiKey, generateMcpApiKey, hashMcpApiKey, isMcpApiKeysEnabled, listMcpApiKeys,
   mcpApiKeyPublicId, normalizeMcpKeyIssuer, revokeMcpApiKey, validateMcpApiKey, validateMcpApiKeyInput,
@@ -135,6 +135,77 @@ describe('mcp-api-keys', () => {
     expect(params[0]).toBe(mcpApiKeyPublicId(key));
     expect(params[1]).toBe(hashMcpApiKey(key));
     expect(mockPool.query.mock.calls[0][0]).not.toMatch(/RETURNING[^;]*key_hash/);
+  });
+
+  describe('memory scope lifecycle', () => {
+    const MEMORY_ISSUER = 'https://auth.example.com/application/o/fluxhaus-memory-oidc/';
+
+    async function createMemoryKey(expiresAt: Date | null = null) {
+      const input = validateMcpApiKeyInput(
+        { label: 'claude', scope: 'memory', ...(expiresAt ? { expiresAt: expiresAt.toISOString() } : {}) },
+        new Date('2026-01-01T00:00:00Z'),
+      );
+      expect(input).toEqual({ label: 'claude', scope: 'memory', expiresAt });
+      if ('error' in input) throw new Error(input.error);
+      mockPool.query.mockResolvedValueOnce({ rows: [{ id: 'mem-1', scope: 'memory' }] });
+      const created = await createMcpApiKey({
+        ...input, ownerSub: 'user-1', ownerUsername: 'alice', ownerIssuer: MEMORY_ISSUER, createdBySub: 'user-1',
+      });
+      const params = mockPool.query.mock.calls[0][1];
+      // Persisted row as the database would return it: hash only, owner identity from the creator.
+      const stored = row(created.key, {
+        public_id: params[0], key_hash: params[1], owner_sub: params[3], owner_issuer: params[4], scope: params[6],
+        expires_at: params[7] ? (params[7] as Date).toISOString() : null,
+      });
+      mockPool.query.mockClear();
+      return { key: created.key, params, stored };
+    }
+
+    it('creates a memory key storing scope memory, the hash and the owner identity', async () => {
+      const { key, params, stored } = await createMemoryKey();
+      expect(params).toContain('memory');
+      expect(params).not.toContain(key);
+      expect(stored).toMatchObject({ scope: 'memory', owner_sub: 'user-1', owner_issuer: MEMORY_ISSUER.replace(/\/$/, '') });
+    });
+
+    it('validates an active memory key and returns its scope and owner', async () => {
+      const { key, stored } = await createMemoryKey();
+      mockPool.query.mockResolvedValueOnce({ rows: [stored] });
+      expect(await validateMcpApiKey(key)).toMatchObject({
+        scope: 'memory', owner_sub: 'user-1', owner_issuer: MEMORY_ISSUER.replace(/\/$/, ''),
+      });
+    });
+
+    it('rejects a memory key after revocation', async () => {
+      const { key, stored } = await createMemoryKey();
+      mockPool.query.mockResolvedValueOnce({ rows: [{ id: stored.id, public_id: stored.public_id }] });
+      expect(await revokeMcpApiKey(stored.id, 'user-1', MEMORY_ISSUER)).toMatchObject({ id: stored.id });
+      expect(mockPool.query.mock.calls[0][0]).toMatch(/SET revoked_at = COALESCE\(revoked_at, NOW\(\)\)/);
+      mockPool.query.mockResolvedValueOnce({ rows: [{ ...stored, revoked_at: '2026-01-02T00:00:00Z' }] });
+      expect(await validateMcpApiKey(key)).toBeNull();
+    });
+
+    it('rejects a memory key after expiry', async () => {
+      const { key, stored } = await createMemoryKey(new Date('2026-02-01T00:00:00Z'));
+      expect(stored.expires_at).toBe('2026-02-01T00:00:00.000Z');
+      mockPool.query.mockResolvedValueOnce({ rows: [stored] });
+      expect(await validateMcpApiKey(key, new Date('2026-01-15T00:00:00Z'))).not.toBeNull();
+      mockPool.query.mockResolvedValueOnce({ rows: [stored] });
+      expect(await validateMcpApiKey(key, new Date('2026-02-02T00:00:00Z'))).toBeNull();
+    });
+
+    it('refuses to create memory keys when the scope schema upgrade failed', async () => {
+      (getMcpKeyScopeMigrationStatus as vi.Mock).mockReturnValueOnce('failed');
+      await expect(createMcpApiKey({
+        label: 'claude', scope: 'memory', ownerSub: 'user-1', ownerUsername: 'alice',
+      })).rejects.toThrow(/memory-scoped MCP API keys are unavailable/);
+      expect(mockPool.query).not.toHaveBeenCalled();
+      (getMcpKeyScopeMigrationStatus as vi.Mock).mockReturnValueOnce('failed');
+      mockPool.query.mockResolvedValueOnce({ rows: [{ id: 'k1' }] });
+      await expect(createMcpApiKey({
+        label: 'x', scope: 'read', ownerSub: 'user-1', ownerUsername: 'alice',
+      })).resolves.toMatchObject({ record: { id: 'k1' } });
+    });
   });
 
   it('normalizes issuers consistently', () => {
