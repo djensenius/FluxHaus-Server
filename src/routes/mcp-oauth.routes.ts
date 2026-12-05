@@ -3,7 +3,9 @@ import crypto from 'crypto';
 import cors from 'cors';
 import { SignJWT, decodeJwt } from 'jose';
 import { getOidcIssuer } from '../middleware/oidc.middleware';
-import { getMcpAuthConfig, getMcpSigningKey, MCP_SCOPE, mcpResource, serverOrigin } from '../mcp-auth';
+import {
+  getMcpAuthConfig, getMcpMemoryAuthConfig, getMcpSigningKey, MCP_MEMORY_SCOPE, MCP_SCOPE, mcpResource, serverOrigin,
+} from '../mcp-auth';
 import logger from '../logger';
 
 const oauthLogger = logger.child({ subsystem: 'mcp-oauth' });
@@ -183,6 +185,24 @@ export default function createMcpOAuthRouter(): Router {
       });
     },
   );
+
+  // RFC 9728 — Protected Resource Metadata for the memory-only endpoint.
+  // Always direct OIDC; never derived from request headers.
+  router.get('/.well-known/oauth-protected-resource/mcp/memory', openCors, (_req, res) => {
+    let config;
+    try {
+      config = getMcpMemoryAuthConfig();
+    } catch {
+      res.status(503).json({ error: 'MCP memory authentication not configured' });
+      return;
+    }
+    res.json({
+      resource: config.resource,
+      authorization_servers: [config.issuer],
+      bearer_methods_supported: ['header'],
+      scopes_supported: [MCP_MEMORY_SCOPE],
+    });
+  });
 
   // RFC 8414 — Authorization Server Metadata
   router.get(

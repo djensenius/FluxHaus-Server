@@ -400,6 +400,7 @@ export function isMcpPromptAllowed(access: McpAccess, name: string): boolean {
  * restricted; an API-key user without an explicit `full` scope gets `read`.
  */
 export function mcpAccessForUser(user: AuthenticatedUser | undefined): McpAccess {
-  if (user?.authMethod !== 'mcp_api_key') return 'full';
+  if (!user?.authMethod) return 'full';
+  // Any MCP-specific credential (API key or memory token) fails closed to read.
   return user.mcpAccess === 'full' ? 'full' : 'read';
 }

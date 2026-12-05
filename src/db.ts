@@ -356,7 +356,7 @@ export async function initDatabase(): Promise<void> {
         owner_sub TEXT NOT NULL,
         owner_issuer TEXT,
         owner_username TEXT NOT NULL,
-        scope TEXT NOT NULL CHECK (scope IN ('read', 'full')),
+        scope TEXT NOT NULL CHECK (scope IN ('read', 'full', 'memory')),
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         expires_at TIMESTAMPTZ,
         last_used_at TIMESTAMPTZ,
@@ -364,6 +364,9 @@ export async function initDatabase(): Promise<void> {
         created_by_sub TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_mcp_api_keys_owner ON mcp_api_keys (owner_sub, created_at DESC);
+      ALTER TABLE mcp_api_keys DROP CONSTRAINT IF EXISTS mcp_api_keys_scope_check;
+      ALTER TABLE mcp_api_keys ADD CONSTRAINT mcp_api_keys_scope_check
+        CHECK (scope IN ('read', 'full', 'memory'));
     `);
     dbLogger.info('Database tables initialized');
   } catch (err) {

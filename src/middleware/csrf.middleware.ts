@@ -49,10 +49,11 @@ export function issueCsrfToken(req: Request, res: Response): string {
  * Paths exempt from CSRF validation.  These are machine-to-machine API
  * endpoints that never use cookie-based authentication:
  *  - /mcp          — MCP Streamable HTTP (Bearer tokens only)
+ *  - /mcp/memory   — memory-only MCP Streamable HTTP (Bearer tokens only)
  *  - /register     — MCP dynamic client registration (unauthenticated OAuth)
  *  - /token        — MCP OAuth token exchange (unauthenticated OAuth)
  */
-const CSRF_EXEMPT_PATHS = new Set(['/mcp', '/register', '/token']);
+const CSRF_EXEMPT_PATHS = new Set(['/mcp', '/mcp/memory', '/register', '/token']);
 
 /**
  * Path prefixes exempt from CSRF validation.  These are admin-only

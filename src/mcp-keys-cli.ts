@@ -8,9 +8,10 @@ import {
 export const MCP_KEYS_CLI_USAGE = `Usage: node dist/mcp-keys.js <command> [options]
 
 Commands:
-  create --sub <sub> --username <name> --scope <read|full> --label <label>
+  create --sub <sub> --username <name> --scope <read|full|memory> --label <label>
          [--issuer <issuer-url>] [--expires <ISO-8601>]
       Create a key for an OIDC user. The key is printed once; store it securely.
+      read/full keys work only on /mcp; memory keys work only on /mcp/memory.
       --issuer defaults to OIDC_ISSUER_URL; it must match the user's login
       issuer for the key to appear in their self-service list. Users who sign
       in through another trusted issuer need an explicit --issuer.
