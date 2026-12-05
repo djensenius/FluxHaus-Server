@@ -2,7 +2,9 @@ import { NextFunction, Request, Response } from 'express';
 import { generateKeyPair, SignJWT } from 'jose';
 import { authMiddleware, requireOidcForMutations, requireRole } from '../auth.middleware';
 import { validateBearerToken } from '../oidc.middleware';
-import { getMcpAuthConfig, McpScopeError, mcpResource, verifyMcpToken } from '../../mcp-auth';
+import {
+  getMcpAuthConfig, McpScopeError, mcpResource, verifyMcpMemoryToken, verifyMcpToken,
+} from '../../mcp-auth';
 import { validateMcpApiKey } from '../../mcp-api-keys';
 
 const authLog = vi.hoisted(() => ({
@@ -32,6 +34,7 @@ vi.mock('../../mcp-auth', async (importOriginal) => {
     ...actual,
     getMcpAuthConfig: vi.fn(actual.getMcpAuthConfig),
     verifyMcpToken: vi.fn().mockResolvedValue(null),
+    verifyMcpMemoryToken: vi.fn().mockResolvedValue(null),
     mcpResource: vi.fn(actual.mcpResource),
     serverOrigin: vi.fn().mockReturnValue('http://localhost:8888'),
   };
@@ -55,6 +58,7 @@ describe('authMiddleware', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     (verifyMcpToken as vi.Mock).mockResolvedValue(null);
+    (verifyMcpMemoryToken as vi.Mock).mockResolvedValue(null);
     (validateBearerToken as vi.Mock).mockResolvedValue(null);
     (validateMcpApiKey as vi.Mock).mockResolvedValue(null);
     delete process.env.MCP_API_KEYS_ENABLED;
@@ -70,6 +74,8 @@ describe('authMiddleware', () => {
     delete process.env.MCP_AUTH_MODE;
     delete process.env.MCP_ISSUER_URL;
     delete process.env.MCP_RESOURCE_URL;
+    delete process.env.MCP_MEMORY_ISSUER_URL;
+    delete process.env.MCP_MEMORY_RESOURCE_URL;
   });
 
   function directMode() {
@@ -289,6 +295,176 @@ describe('authMiddleware', () => {
       expect(validateBearerToken).not.toHaveBeenCalled();
       expect(next).not.toHaveBeenCalled();
       expectNoSecretLogged();
+    });
+  });
+
+  describe('memory-only MCP endpoint (/mcp/memory)', () => {
+    const MEMORY_ISSUER = 'https://auth.example.com/application/o/fluxhaus-memory-oidc/';
+    const MEMORY_RESOURCE = 'https://api.example.com/mcp/memory';
+    const MEMORY_CHALLENGE = 'Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp/memory"';
+    const memoryKey = {
+      id: 'mem-key', public_id: '0123456789abcdef', owner_sub: 'user-1', owner_issuer: 'https://idp',
+      owner_username: 'alice', scope: 'memory',
+    };
+
+    function memoryMode() {
+      process.env.MCP_MEMORY_ISSUER_URL = MEMORY_ISSUER;
+      process.env.MCP_MEMORY_RESOURCE_URL = MEMORY_RESOURCE;
+    }
+
+    it.each(['/mcp/memory', '/MCP/Memory', '/mcp/memory/'])(
+      'accepts a verified memory token at %s with identity from the token only', async (path) => {
+        memoryMode();
+        directMode();
+        (verifyMcpMemoryToken as vi.Mock).mockResolvedValue({
+          sub: 'account-1', preferred_username: 'one', oidcIssuer: MEMORY_ISSUER,
+        });
+        const req = mockReq({ authorization: 'Bearer memory-token', host: 'evil.example', 'x-hindsight-subject': 'victim' }, path) as Request;
+        await authMiddleware(req, mockRes() as Response, next);
+        expect(req.user).toEqual({
+          role: 'admin', username: 'one', sub: 'account-1', email: undefined, name: undefined,
+          issuer: MEMORY_ISSUER, authMethod: 'mcp_memory_oauth', mcpAccess: 'memory',
+        });
+        expect(verifyMcpMemoryToken).toHaveBeenCalledWith('memory-token', { issuer: MEMORY_ISSUER, resource: MEMORY_RESOURCE });
+        expect(verifyMcpToken).not.toHaveBeenCalled();
+        expect(validateBearerToken).not.toHaveBeenCalled();
+        expect(next).toHaveBeenCalled();
+      },
+    );
+
+    it('rejects invalid tokens with a configuration-derived memory challenge', async () => {
+      memoryMode();
+      const res = mockRes() as Response;
+      const req = mockReq({ authorization: 'Bearer mcp-token', host: 'attacker.example', 'x-forwarded-host': 'attacker.example' }, '/mcp/memory') as Request;
+      await authMiddleware(req, res, next);
+      expect(res.status).toHaveBeenCalledWith(401);
+      expect(res.setHeader).toHaveBeenCalledWith('WWW-Authenticate', MEMORY_CHALLENGE);
+      expect(verifyMcpToken).not.toHaveBeenCalled();
+      expect(validateBearerToken).not.toHaveBeenCalled();
+      expect(next).not.toHaveBeenCalled();
+    });
+
+    it('returns 403 insufficient_scope with the memory scope', async () => {
+      memoryMode();
+      (verifyMcpMemoryToken as vi.Mock).mockRejectedValueOnce(new McpScopeError());
+      const res = mockRes() as Response;
+      await authMiddleware(mockReq({ authorization: 'Bearer no-scope' }, '/mcp/memory') as Request, res, next);
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(res.setHeader).toHaveBeenLastCalledWith(
+        'WWW-Authenticate', `${MEMORY_CHALLENGE}, error="insufficient_scope", scope="fluxhaus:memory"`,
+      );
+      expect(next).not.toHaveBeenCalled();
+    });
+
+    it.each(['', 'Basic YWRtaW46YWRtaW5wYXNz', 'Bearer proxy-token'])(
+      'excludes cookie/session/basic/proxy/userinfo auth (%s)', async (authorization) => {
+        memoryMode();
+        (validateBearerToken as vi.Mock).mockResolvedValue({ sub: 'would-be-admin' });
+        const req = {
+          ...mockReq({ authorization }, '/mcp/memory'),
+          signedCookies: { auth_user: JSON.stringify({ role: 'admin', username: 'admin', sub: 'user-1' }) },
+          session: { user: { role: 'admin', username: 'admin', sub: 'user-1' } },
+        } as Request;
+        const res = mockRes() as Response;
+        await authMiddleware(req, res, next);
+        expect(res.status).toHaveBeenCalledWith(401);
+        expect(res.setHeader).toHaveBeenCalledWith('WWW-Authenticate', MEMORY_CHALLENGE);
+        expect(req.user).toBeUndefined();
+        expect(validateBearerToken).not.toHaveBeenCalled();
+        expect(verifyMcpToken).not.toHaveBeenCalled();
+        expect(next).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ['MCP_MEMORY_ISSUER_URL', undefined],
+      ['MCP_MEMORY_RESOURCE_URL', 'https://api.example.com/mcp'],
+    ])('fails closed (503) for OAuth when %s=%s is invalid', async (name, value) => {
+      memoryMode();
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+      for (const authorization of ['Bearer memory-token', '']) {
+        const res = mockRes() as Response;
+        // eslint-disable-next-line no-await-in-loop
+        await authMiddleware(mockReq({ authorization }, '/mcp/memory') as Request, res, next);
+        expect(res.status).toHaveBeenCalledWith(503);
+      }
+      expect(verifyMcpMemoryToken).not.toHaveBeenCalled();
+      expect(next).not.toHaveBeenCalled();
+    });
+
+    it('accepts a memory API key even when memory OAuth is not configured', async () => {
+      process.env.MCP_API_KEYS_ENABLED = 'true';
+      (validateMcpApiKey as vi.Mock).mockResolvedValue(memoryKey);
+      const req = mockReq({ authorization: `Bearer ${API_KEY}` }, '/mcp/memory') as Request;
+      await authMiddleware(req, mockRes() as Response, next);
+      expect(req.user).toEqual({
+        role: 'admin', username: 'alice', sub: 'user-1', issuer: 'https://idp',
+        authMethod: 'mcp_api_key', mcpAccess: 'memory', mcpKeyId: 'mem-key',
+      });
+      expect(verifyMcpMemoryToken).not.toHaveBeenCalled();
+      expect(next).toHaveBeenCalled();
+    });
+
+    it('rejects an invalid or disabled key on /mcp/memory with 401', async () => {
+      memoryMode();
+      (validateMcpApiKey as vi.Mock).mockResolvedValue(memoryKey);
+      const res = mockRes() as Response;
+      await authMiddleware(mockReq({ authorization: `Bearer ${API_KEY}` }, '/mcp/memory') as Request, res, next);
+      expect(res.status).toHaveBeenCalledWith(401);
+      expect(res.setHeader).toHaveBeenCalledWith('WWW-Authenticate', MEMORY_CHALLENGE);
+      expect(validateMcpApiKey).not.toHaveBeenCalled();
+      expect(next).not.toHaveBeenCalled();
+    });
+
+    it.each(['read', 'full'])('refuses a valid %s key on /mcp/memory', async (scope) => {
+      memoryMode();
+      process.env.MCP_API_KEYS_ENABLED = 'true';
+      (validateMcpApiKey as vi.Mock).mockResolvedValue({ ...memoryKey, scope });
+      const req = mockReq({ authorization: `Bearer ${API_KEY}` }, '/mcp/memory') as Request;
+      const res = mockRes() as Response;
+      await authMiddleware(req, res, next);
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(req.user).toBeUndefined();
+      expect(next).not.toHaveBeenCalled();
+    });
+
+    it.each(['/mcp', '/MCP/'])('refuses a valid memory key on %s', async (path) => {
+      process.env.MCP_API_KEYS_ENABLED = 'true';
+      (validateMcpApiKey as vi.Mock).mockResolvedValue(memoryKey);
+      const req = mockReq({ authorization: `Bearer ${API_KEY}` }, path) as Request;
+      const res = mockRes() as Response;
+      await authMiddleware(req, res, next);
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(req.user).toBeUndefined();
+      expect(next).not.toHaveBeenCalled();
+    });
+
+    it('denies memory keys on REST before any validator', async () => {
+      process.env.MCP_API_KEYS_ENABLED = 'true';
+      (validateMcpApiKey as vi.Mock).mockResolvedValue(memoryKey);
+      const res = mockRes() as Response;
+      await authMiddleware(mockReq({ authorization: `Bearer ${API_KEY}` }, '/mcp/memory/other') as Request, res, next);
+      expect(res.status).toHaveBeenCalledWith(401);
+      expect(validateMcpApiKey).not.toHaveBeenCalled();
+      expect(next).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { iss: MEMORY_ISSUER, scope: 'fluxhaus:memory' },
+      { aud: MEMORY_RESOURCE },
+      { aud: ['other', MEMORY_RESOURCE] },
+    ])('denies memory JWT claims on REST before legacy userinfo (%j)', async (claims) => {
+      memoryMode();
+      (validateBearerToken as vi.Mock).mockResolvedValue({ sub: 'would-be-admin' });
+      const token = `${Buffer.from('{"alg":"none"}').toString('base64url')}.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.invalid`;
+      const req = mockReq({ authorization: `Bearer ${token}` }, '/startCar') as Request;
+      const res = mockRes() as Response;
+      await authMiddleware(req, res, next);
+      expect(res.status).toHaveBeenCalledWith(401);
+      expect(validateBearerToken).not.toHaveBeenCalled();
+      expect(req.user).toBeUndefined();
+      expect(next).not.toHaveBeenCalled();
     });
   });
 
