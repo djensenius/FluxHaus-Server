@@ -12,11 +12,12 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 
 /**
  * Self-service key management is limited to OIDC-authenticated users (with a
- * `sub`). Basic-auth users have no sub; API-key users are rejected here as
- * defense in depth (the auth middleware already denies keys off /mcp).
+ * `sub`). Basic-auth users have no sub; API-key and memory-token users are
+ * rejected here as defense in depth (the auth middleware already denies them
+ * off the MCP endpoints).
  */
 function requireOidcUser(req: Request, res: Response, next: NextFunction): void {
-  if (!req.user?.sub || req.user.role !== 'admin' || req.user.authMethod === 'mcp_api_key') {
+  if (!req.user?.sub || req.user.role !== 'admin' || req.user.authMethod) {
     res.status(403).json({ error: 'OIDC authentication required' });
     return;
   }

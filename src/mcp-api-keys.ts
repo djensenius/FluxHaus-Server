@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { getPool } from './db';
+import { getMcpKeyScopeMigrationStatus, getPool } from './db';
 import logger from './logger';
 
 const keysLogger = logger.child({ subsystem: 'mcp-api-keys' });
@@ -10,7 +10,11 @@ const KEY_PATTERN = /^fhmcp_([0-9a-f]{16})_([0-9a-f]{64})$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const MAX_LABEL_LENGTH = 100;
 
-export type McpApiKeyScope = 'read' | 'full';
+/**
+ * `read`/`full` keys are valid only on /mcp; `memory` keys only on the
+ * memory-only endpoint /mcp/memory.
+ */
+export type McpApiKeyScope = 'read' | 'full' | 'memory';
 
 export interface McpApiKey {
   id: string;
@@ -54,7 +58,7 @@ export function mcpApiKeyPublicId(token: string): string | null {
 }
 
 export function isMcpApiKeyScope(value: unknown): value is McpApiKeyScope {
-  return value === 'read' || value === 'full';
+  return value === 'read' || value === 'full' || value === 'memory';
 }
 
 export function hashMcpApiKey(token: string): string {
@@ -123,7 +127,7 @@ export function validateMcpApiKeyInput(
   if (!label || label.length > MAX_LABEL_LENGTH) {
     return { error: `label is required (max ${MAX_LABEL_LENGTH} characters)` };
   }
-  if (!isMcpApiKeyScope(input.scope)) return { error: 'scope must be "read" or "full"' };
+  if (!isMcpApiKeyScope(input.scope)) return { error: 'scope must be "read", "full" or "memory"' };
   let expiresAt: Date | null = null;
   if (input.expiresAt !== undefined && input.expiresAt !== null && input.expiresAt !== '') {
     if (typeof input.expiresAt !== 'string') return { error: 'expiresAt must be an ISO 8601 timestamp' };
@@ -147,6 +151,9 @@ export function normalizeMcpKeyIssuer(issuer?: string | null): string | null {
 export async function createMcpApiKey(input: CreateMcpApiKeyInput): Promise<{ key: string; record: McpApiKey }> {
   const pool = getPool();
   if (!pool) throw new Error('Database not available');
+  if (input.scope === 'memory' && getMcpKeyScopeMigrationStatus() === 'failed') {
+    throw new Error('memory-scoped MCP API keys are unavailable: mcp_api_keys schema upgrade failed');
+  }
   const { key, publicId } = generateMcpApiKey();
   const result = await pool.query(
     `INSERT INTO mcp_api_keys

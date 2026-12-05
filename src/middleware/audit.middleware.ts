@@ -25,6 +25,10 @@ function auditMiddleware(req: Request, _res: Response, next: NextFunction): void
     ...(user?.authMethod === 'mcp_api_key' ? {
       details: { authMethod: user.authMethod, mcpKeyId: user.mcpKeyId, mcpAccess: user.mcpAccess },
     } : {}),
+    // Memory-only OAuth tokens: record the auth kind and scope, never content.
+    ...(user?.authMethod === 'mcp_memory_oauth' ? {
+      details: { authMethod: user.authMethod, mcpAccess: user.mcpAccess },
+    } : {}),
   }).catch((err) => {
     auditLogger.debug({ err }, 'Audit log write failed');
   });

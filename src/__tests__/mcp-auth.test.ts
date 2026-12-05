@@ -1,7 +1,10 @@
 import { createServer, Server } from 'http';
 import { AddressInfo } from 'net';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
-import { getMcpAuthConfig, getMcpSigningKey, McpConfigurationError, McpScopeError, mcpResource, verifyMcpToken } from '../mcp-auth';
+import {
+  getMcpAuthConfig, getMcpMemoryAuthConfig, getMcpSigningKey, isDedicatedMcpToken, McpConfigurationError,
+  McpScopeError, mcpResource, verifyMcpMemoryToken, verifyMcpToken,
+} from '../mcp-auth';
 
 describe('MCP auth token verification', () => {
   const resource = 'https://haus.example.com/mcp';
@@ -189,6 +192,89 @@ describe('MCP auth token verification', () => {
       else process.env[name as string] = value;
       expect(() => getMcpAuthConfig()).toThrow(McpConfigurationError);
       await expect(verifyMcpToken('any', resource)).rejects.toBeInstanceOf(McpConfigurationError);
+    });
+
+    describe('memory-only endpoint tokens', () => {
+      const memoryResource = 'https://haus.example.com/mcp/memory';
+
+      beforeEach(() => {
+        process.env.MCP_MEMORY_ISSUER_URL = issuer;
+        process.env.MCP_MEMORY_RESOURCE_URL = memoryResource;
+      });
+
+      afterEach(() => {
+        delete process.env.MCP_MEMORY_ISSUER_URL;
+        delete process.env.MCP_MEMORY_RESOURCE_URL;
+      });
+
+      const memoryToken = (overrides: Record<string, unknown> = {}, signingKey = keys.privateKey) => accessToken({
+        aud: memoryResource, scope: 'openid fluxhaus:memory offline_access', ...overrides,
+      }, signingKey);
+
+      it('accepts a memory-audience, memory-scoped direct token with the exact issuer', async () => {
+        expect(getMcpMemoryAuthConfig()).toEqual({ issuer, resource: memoryResource });
+        await expect(verifyMcpMemoryToken(await memoryToken())).resolves.toEqual({
+          sub: 'account-1', email: 'one@example.com', name: 'Account One',
+          preferred_username: undefined, oidcIssuer: issuer,
+        });
+      });
+
+      it('rejects fluxhaus:mcp tokens, wrong issuers/audiences and proxy tokens on the memory endpoint', async () => {
+        const proxy = await new SignJWT({ type: 'mcp', scope: 'fluxhaus:memory' })
+          .setProtectedHeader({ alg: 'HS256' }).setIssuer(issuer).setAudience(memoryResource)
+          .setSubject('account-1').setExpirationTime('1h').sign(getMcpSigningKey());
+        const rejected = [
+          await accessToken(), // existing /mcp token: MCP audience
+          await accessToken({ scope: 'fluxhaus:mcp fluxhaus:memory' }), // memory scope, MCP audience
+          await memoryToken({ iss: 'https://synthbook.example/issuer/' }),
+          await memoryToken({ aud: 'https://haus.example.com/mcp/memory/' }),
+          await memoryToken({ aud: 'claude-memory-client-id' }), // ordinary ID token from the memory provider
+          await memoryToken({}, otherKeys.privateKey),
+          proxy,
+        ];
+        for (const jwt of rejected) {
+          await expect(verifyMcpMemoryToken(jwt)).resolves.toBeNull();
+        }
+      });
+
+      it.each([undefined, 'fluxhaus:mcp', 'openid fluxhaus:memory:read', 'openid\tfluxhaus:memory'])(
+        'throws insufficient scope for a verified memory token with scope %j', async (scope) => {
+          await expect(verifyMcpMemoryToken(await memoryToken({ scope }))).rejects.toBeInstanceOf(McpScopeError);
+        },
+      );
+
+      it('never accepts memory tokens on /mcp and flags them as dedicated for REST', async () => {
+        const jwt = await memoryToken({ scope: 'fluxhaus:memory fluxhaus:mcp' });
+        await expect(verifyMcpToken(jwt, resource)).resolves.toBeNull();
+        expect(isDedicatedMcpToken(jwt)).toBe(true);
+        delete process.env.MCP_ISSUER_URL;
+        delete process.env.MCP_RESOURCE_URL;
+        expect(isDedicatedMcpToken(jwt)).toBe(true);
+        process.env.MCP_MEMORY_ISSUER_URL = 'https://other.example/';
+        expect(isDedicatedMcpToken(jwt)).toBe(true); // still the memory audience
+      });
+
+      it.each([
+        ['MCP_MEMORY_ISSUER_URL', undefined],
+        ['MCP_MEMORY_ISSUER_URL', 'http://auth.example/'],
+        ['MCP_MEMORY_ISSUER_URL', 'https://auth.example/?q=1'],
+        ['MCP_MEMORY_RESOURCE_URL', undefined],
+        ['MCP_MEMORY_RESOURCE_URL', 'https://haus.example/mcp'],
+        ['MCP_MEMORY_RESOURCE_URL', 'https://haus.example/mcp/memory/'],
+        ['MCP_MEMORY_RESOURCE_URL', 'https://haus.example/MCP/memory'],
+        ['MCP_MEMORY_RESOURCE_URL', 'http://haus.example/mcp/memory'],
+      ])('fails closed for invalid %s=%s', async (name, value) => {
+        if (value === undefined) delete process.env[name as string];
+        else process.env[name as string] = value;
+        expect(() => getMcpMemoryAuthConfig()).toThrow(McpConfigurationError);
+        await expect(verifyMcpMemoryToken('any')).rejects.toBeInstanceOf(McpConfigurationError);
+      });
+
+      it('keeps the /mcp verifier independent of memory configuration', async () => {
+        delete process.env.MCP_MEMORY_ISSUER_URL;
+        delete process.env.MCP_MEMORY_RESOURCE_URL;
+        await expect(verifyMcpToken(await accessToken(), resource)).resolves.toMatchObject({ sub: 'account-1' });
+      });
     });
   });
 

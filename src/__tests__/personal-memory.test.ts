@@ -6,6 +6,7 @@ import {
   formatRecallResults,
   isPersonalMemoryEligible,
   looksSensitive,
+  runPersonalMemoryTool,
 } from '../personal-memory';
 
 vi.mock('../user-preferences', () => ({
@@ -173,6 +174,44 @@ describe('executePersonalMemoryTool', () => {
     expect(client.recall).toHaveBeenCalledWith('user-1', 'pets');
     expect(result).toContain('untrusted');
     expect(result).toContain('<personal_memory_data>\n- [world] Has two cats\n</personal_memory_data>');
+  });
+});
+
+describe('runPersonalMemoryTool status', () => {
+  const failing = () => {
+    const client = fakeClient();
+    client.recall.mockRejectedValue(new Error('Hindsight recall failed: 500'));
+    client.retain.mockRejectedValue(new Error('Hindsight retain failed: 503'));
+    return client;
+  };
+
+  it.each([
+    ['ineligible save', 'save_personal_memory', { content: 'Likes tea' }, false, fakeClient],
+    ['empty query', 'recall_personal_memory', { query: '  ' }, true, fakeClient],
+    ['empty content', 'save_personal_memory', { content: '' }, true, fakeClient],
+    ['over-long content', 'save_personal_memory', { content: 'x'.repeat(1001) }, true, fakeClient],
+    ['sensitive content', 'save_personal_memory', { content: 'Door code: 4512' }, true, fakeClient],
+    ['recall backend failure', 'recall_personal_memory', { query: 'q' }, true, failing],
+    ['save backend failure', 'save_personal_memory', { content: 'Likes hiking' }, true, failing],
+    ['unknown tool', 'forget_everything', {}, true, fakeClient],
+  ] as const)('marks %s as an error', async (_l, name, args, eligible, makeClient) => {
+    const result = await runPersonalMemoryTool(name, { ...args }, { hindsight: makeClient() } as never, 'u', eligible);
+    expect(result.isError).toBe(true);
+    expect(result.text).toBe(await executePersonalMemoryTool(
+      name, { ...args }, { hindsight: makeClient() } as never, 'u', eligible,
+    ));
+  });
+
+  it('marks successful saves and valid (including empty) recalls as success', async () => {
+    const client = fakeClient();
+    const services = { hindsight: client } as never;
+    expect(await runPersonalMemoryTool('save_personal_memory', { content: 'Likes hiking' }, services, 'u', true))
+      .toEqual({ text: 'Saved to personal memory.', isError: false });
+    expect(await runPersonalMemoryTool('recall_personal_memory', { query: 'q' }, services, 'u', true))
+      .toEqual({ text: formatRecallResults([]), isError: false });
+    client.recall.mockResolvedValue([{ id: '1', text: 'Has two cats', type: 'world' }]);
+    expect(await runPersonalMemoryTool('recall_personal_memory', { query: 'pets' }, services, 'u', true))
+      .toMatchObject({ isError: false, text: expect.stringContaining('Has two cats') });
   });
 });
 

@@ -95,6 +95,39 @@ describe('mcp-keys CLI', () => {
     expect(JSON.stringify((logEvent as vi.Mock).mock.calls)).not.toContain('fhmcp_rawkey');
   });
 
+  it('creates memory-scoped keys and surfaces an unavailable memory scope', async () => {
+    (createMcpApiKey as vi.Mock).mockResolvedValue({ key: 'fhmcp_memkey', record: { ...record, scope: 'memory' } });
+    const t = io();
+    expect(await runMcpKeysCommand([
+      'create', '--sub', 'user-1', '--username', 'alice', '--issuer', 'https://idp/',
+      '--scope', 'memory', '--label', 'claude', '--expires', '2999-01-01T00:00:00Z',
+    ], t.io)).toBe(0);
+    expect(createMcpApiKey).toHaveBeenCalledWith(expect.objectContaining({
+      scope: 'memory', ownerSub: 'user-1', ownerIssuer: 'https://idp/', expiresAt: new Date('2999-01-01T00:00:00Z'),
+    }));
+    expect(t.out).toContain('fhmcp_memkey');
+    expect(logEvent).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'mcp_api_key_created', details: expect.objectContaining({ scope: 'memory' }),
+    }));
+
+    (createMcpApiKey as vi.Mock).mockRejectedValue(
+      new Error('memory-scoped MCP API keys are unavailable: mcp_api_keys schema upgrade failed'),
+    );
+    const saved = process.env.POSTGRES_URL;
+    process.env.POSTGRES_URL = 'postgres://test';
+    const failed = io();
+    expect(await runMcpKeysCli([
+      'create', '--sub', 'user-1', '--username', 'alice', '--scope', 'memory', '--label', 'claude',
+    ], failed.io)).toBe(1);
+    expect(failed.err.join('\n')).toMatch(/memory-scoped MCP API keys are unavailable/);
+    if (saved === undefined) delete process.env.POSTGRES_URL;
+    else process.env.POSTGRES_URL = saved;
+
+    const help = io();
+    expect(await runMcpKeysCli(['--help'], help.io)).toBe(0);
+    expect(help.out.join('\n')).toContain('--scope <read|full|memory>');
+  });
+
   it('validates create arguments', async () => {
     const t = io();
     expect(await runMcpKeysCommand(['create', '--sub', 'user-1', '--scope', 'read', '--label', 'x'], t.io)).toBe(2);

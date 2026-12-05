@@ -48,6 +48,8 @@ describe('/mcp-keys routes', () => {
     ['Basic admin without sub', { role: 'admin', username: 'admin' }],
     ['demo user', { role: 'demo', username: 'demo', sub: 'demo-sub' }],
     ['MCP API key user', { ...oidcUser, authMethod: 'mcp_api_key', mcpAccess: 'full' }],
+    ['memory MCP API key user', { ...oidcUser, authMethod: 'mcp_api_key', mcpAccess: 'memory' }],
+    ['memory OAuth token user', { ...oidcUser, authMethod: 'mcp_memory_oauth', mcpAccess: 'memory' }],
   ] as [string, AuthenticatedUser | undefined][])('rejects %s', async (_label, user) => {
     const app = makeApp(user);
     await request(app).get('/mcp-keys').expect(403);
@@ -105,6 +107,37 @@ describe('/mcp-keys routes', () => {
     await request(makeApp(oidcUser)).delete(`/mcp-keys/${KEY_ID}`).expect(404);
     await request(makeApp(oidcUser)).delete('/mcp-keys/not-a-uuid').expect(404);
     expect(revokeMcpApiKey).toHaveBeenCalledTimes(2);
+  });
+
+  it('creates, lists and revokes a memory-scoped key for the caller', async () => {
+    (createMcpApiKey as vi.Mock).mockResolvedValue({
+      key: 'fhmcp_memsecret', record: { id: KEY_ID, public_id: 'mem', scope: 'memory', label: 'claude' },
+    });
+    const created = await request(makeApp(oidcUser)).post('/mcp-keys')
+      .send({ label: 'claude', scope: 'memory', expiresAt: '2999-01-01T00:00:00Z' }).expect(201);
+    expect(created.body).toMatchObject({ scope: 'memory', key: 'fhmcp_memsecret' });
+    expect(createMcpApiKey).toHaveBeenCalledWith(expect.objectContaining({
+      scope: 'memory', ownerSub: 'user-1', ownerIssuer: 'https://idp/', expiresAt: new Date('2999-01-01T00:00:00Z'),
+    }));
+    expect(logEvent).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'mcp_api_key_created', details: expect.objectContaining({ scope: 'memory' }),
+    }));
+    expect(JSON.stringify((logEvent as vi.Mock).mock.calls)).not.toContain('fhmcp_memsecret');
+
+    (listMcpApiKeys as vi.Mock).mockResolvedValue([{ id: KEY_ID, public_id: 'mem', scope: 'memory' }]);
+    const listed = await request(makeApp(oidcUser)).get('/mcp-keys').expect(200);
+    expect(listed.body.keys).toEqual([{ id: KEY_ID, public_id: 'mem', scope: 'memory' }]);
+
+    (revokeMcpApiKey as vi.Mock).mockResolvedValueOnce({ id: KEY_ID, public_id: 'mem' });
+    await request(makeApp(oidcUser)).delete(`/mcp-keys/${KEY_ID}`).expect(204);
+    expect(revokeMcpApiKey).toHaveBeenCalledWith(KEY_ID, 'user-1', 'https://idp/');
+  });
+
+  it('returns 503 when memory keys are unavailable after a failed schema upgrade', async () => {
+    (createMcpApiKey as vi.Mock).mockRejectedValue(
+      new Error('memory-scoped MCP API keys are unavailable: mcp_api_keys schema upgrade failed'),
+    );
+    await request(makeApp(oidcUser)).post('/mcp-keys').send({ label: 'claude', scope: 'memory' }).expect(503);
   });
 
   it('returns 503 when the database is unavailable', async () => {

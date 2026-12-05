@@ -55,6 +55,15 @@ export function issueCsrfToken(req: Request, res: Response): string {
 const CSRF_EXEMPT_PATHS = new Set(['/mcp', '/register', '/token']);
 
 /**
+ * Memory-only MCP Streamable HTTP endpoint (Bearer tokens / API keys only).
+ * Matches exactly the paths the auth middleware routes to memory auth
+ * (`isMcpMemoryPath`): case-insensitive with at most one trailing slash, so
+ * aliases like `/MCP/Memory` and `/mcp/memory/` reach auth and get a proper
+ * 401 challenge. Kept local to avoid importing the auth middleware here.
+ */
+const isCsrfExemptMcpMemoryPath = (path: string): boolean => /^\/mcp\/memory\/?$/i.test(path);
+
+/**
  * Path prefixes exempt from CSRF validation.  These are admin-only
  * endpoints already protected by requireRole('admin') and served from
  * an inline HTML page whose session cookie may not propagate to fetch
@@ -71,7 +80,7 @@ export function csrfMiddleware(req: Request, res: Response, next: NextFunction):
 
   // Machine-to-machine API endpoints that use Bearer tokens or are part of
   // the OAuth flow — never cookie-authenticated, not susceptible to CSRF.
-  if (CSRF_EXEMPT_PATHS.has(req.path)) {
+  if (CSRF_EXEMPT_PATHS.has(req.path) || isCsrfExemptMcpMemoryPath(req.path)) {
     next();
     return;
   }

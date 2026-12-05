@@ -5,6 +5,8 @@
 import { createRemoteJWKSet, decodeJwt, JWTPayload, jwtVerify } from 'jose';
 
 export const MCP_SCOPE = 'fluxhaus:mcp';
+/** Scope for the memory-only MCP endpoint (/mcp/memory). */
+export const MCP_MEMORY_SCOPE = 'fluxhaus:memory';
 
 export class McpConfigurationError extends Error {}
 export class McpScopeError extends Error {}
@@ -39,15 +41,31 @@ export function getMcpAuthConfig(): McpAuthConfig {
   return { mode, issuer: process.env.MCP_ISSUER_URL as string, resource: resource.href };
 }
 
-let discoveryCache: {
-  issuer: string;
+export interface McpMemoryAuthConfig { issuer: string; resource: string }
+
+/**
+ * Direct OIDC configuration for the memory-only endpoint. Same strictness as
+ * the /mcp direct mode; the resource path must be exactly /mcp/memory.
+ */
+export function getMcpMemoryAuthConfig(): McpMemoryAuthConfig {
+  trustedUrl(process.env.MCP_MEMORY_ISSUER_URL);
+  const resource = trustedUrl(process.env.MCP_MEMORY_RESOURCE_URL);
+  if (resource.pathname !== '/mcp/memory') throw new McpConfigurationError();
+  return { issuer: process.env.MCP_MEMORY_ISSUER_URL as string, resource: resource.href };
+}
+
+type DiscoveryEntry = {
   expiresAt: number;
   lookup: Promise<ReturnType<typeof createRemoteJWKSet>>;
-} | undefined;
+};
+
+// Keyed by exact issuer; only operator-configured issuers are ever looked up.
+const discoveryCache = new Map<string, DiscoveryEntry>();
 
 /** Only the dedicated, operator-configured issuer may supply the JWKS location. */
 async function issuerKeys(issuer: string) {
-  if (!discoveryCache || discoveryCache.issuer !== issuer || discoveryCache.expiresAt <= Date.now()) {
+  let entry = discoveryCache.get(issuer);
+  if (!entry || entry.expiresAt <= Date.now()) {
     const lookup = (async () => {
       const response = await fetch(`${issuer.replace(/\/$/, '')}/.well-known/openid-configuration`, {
         signal: AbortSignal.timeout(5000),
@@ -65,24 +83,28 @@ async function issuerKeys(issuer: string) {
         cacheMaxAge: 300_000,
       });
     })();
-    discoveryCache = { issuer, expiresAt: Date.now() + 300_000, lookup };
+    entry = { expiresAt: Date.now() + 300_000, lookup };
+    discoveryCache.set(issuer, entry);
     // A failed discovery must not poison subsequent attempts, nor clear newer lookups.
     lookup.catch(() => {
-      if (discoveryCache?.lookup === lookup) discoveryCache = undefined;
+      if (discoveryCache.get(issuer)?.lookup === lookup) discoveryCache.delete(issuer);
     });
   }
-  return discoveryCache.lookup;
+  return entry.lookup;
 }
 
-/** Deny-only decoding: dedicated MCP tokens must never reach legacy userinfo auth. */
+/**
+ * Deny-only decoding: dedicated MCP and memory tokens must never reach legacy
+ * userinfo auth.
+ */
 export function isDedicatedMcpToken(token: string): boolean {
   try {
     const payload = decodeJwt(token);
-    const issuer = process.env.MCP_ISSUER_URL;
-    const resource = process.env.MCP_RESOURCE_URL;
-    return Boolean((issuer && payload.iss === issuer)
-      || (resource && (payload.aud === resource
-        || (Array.isArray(payload.aud) && payload.aud.includes(resource)))));
+    const issuers = [process.env.MCP_ISSUER_URL, process.env.MCP_MEMORY_ISSUER_URL];
+    const resources = [process.env.MCP_RESOURCE_URL, process.env.MCP_MEMORY_RESOURCE_URL];
+    return issuers.some((issuer) => issuer && payload.iss === issuer)
+      || resources.some((resource) => resource && (payload.aud === resource
+        || (Array.isArray(payload.aud) && payload.aud.includes(resource))));
   } catch {
     return false;
   }
@@ -128,6 +150,42 @@ export interface McpTokenClaims {
 }
 
 /**
+ * Verify an asymmetric access JWT from an operator-configured issuer with an
+ * exact audience and required scope. Invalid tokens return null; a verified
+ * token lacking the scope throws McpScopeError.
+ */
+async function verifyDirectAccessToken(
+  token: string,
+  issuer: string,
+  resource: string,
+  requiredScope: string,
+): Promise<McpTokenClaims | null> {
+  let payload: JWTPayload;
+  try {
+    ({ payload } = await jwtVerify(token, await issuerKeys(issuer), {
+      algorithms: ['RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'ES256', 'ES384', 'ES512', 'EdDSA'],
+      issuer,
+      audience: resource,
+      requiredClaims: ['iss', 'aud', 'exp', 'sub'],
+    }));
+    if (typeof payload.sub !== 'string' || !payload.sub.trim()) return null;
+  } catch {
+    return null;
+  }
+  // Only report insufficient scope after validating signature and identity.
+  if (typeof payload.scope !== 'string'
+      || !/^[\x21\x23-\x5B\x5D-\x7E]+(?: [\x21\x23-\x5B\x5D-\x7E]+)*$/.test(payload.scope)
+      || !payload.scope.split(' ').includes(requiredScope)) throw new McpScopeError();
+  return {
+    sub: payload.sub,
+    email: typeof payload.email === 'string' ? payload.email : undefined,
+    preferred_username: typeof payload.preferred_username === 'string' ? payload.preferred_username : undefined,
+    name: typeof payload.name === 'string' ? payload.name : undefined,
+    oidcIssuer: issuer,
+  };
+}
+
+/**
  * Verify only the configured mode's JWTs. Proxy tokens remain audience-bound
  * to the request's resource; direct tokens use only operator configuration.
  * Invalid tokens return null; configuration and verified scope failures throw.
@@ -137,31 +195,7 @@ export async function verifyMcpToken(
   expectedResource: string,
   config: McpAuthConfig = getMcpAuthConfig(),
 ): Promise<McpTokenClaims | null> {
-  if (config.mode === 'oidc') {
-    let payload: JWTPayload;
-    try {
-      ({ payload } = await jwtVerify(token, await issuerKeys(config.issuer), {
-        algorithms: ['RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'ES256', 'ES384', 'ES512', 'EdDSA'],
-        issuer: config.issuer,
-        audience: config.resource,
-        requiredClaims: ['iss', 'aud', 'exp', 'sub'],
-      }));
-      if (typeof payload.sub !== 'string' || !payload.sub.trim()) return null;
-    } catch {
-      return null;
-    }
-    // Only report insufficient scope after validating signature and identity.
-    if (typeof payload.scope !== 'string'
-        || !/^[\x21\x23-\x5B\x5D-\x7E]+(?: [\x21\x23-\x5B\x5D-\x7E]+)*$/.test(payload.scope)
-        || !payload.scope.split(' ').includes(MCP_SCOPE)) throw new McpScopeError();
-    return {
-      sub: payload.sub,
-      email: typeof payload.email === 'string' ? payload.email : undefined,
-      preferred_username: typeof payload.preferred_username === 'string' ? payload.preferred_username : undefined,
-      name: typeof payload.name === 'string' ? payload.name : undefined,
-      oidcIssuer: config.issuer,
-    };
-  }
+  if (config.mode === 'oidc') return verifyDirectAccessToken(token, config.issuer, config.resource, MCP_SCOPE);
   try {
     const issuer = new URL(expectedResource).origin;
     const { payload } = await jwtVerify(token, getMcpSigningKey(), {
@@ -181,4 +215,16 @@ export async function verifyMcpToken(
   } catch {
     return null;
   }
+}
+
+/**
+ * Verify a memory-only access JWT: direct OIDC only (never proxy tokens),
+ * exact MCP_MEMORY_ISSUER_URL issuer, MCP_MEMORY_RESOURCE_URL audience and
+ * the fluxhaus:memory scope. Invalid tokens return null; scope failures throw.
+ */
+export async function verifyMcpMemoryToken(
+  token: string,
+  config: McpMemoryAuthConfig = getMcpMemoryAuthConfig(),
+): Promise<McpTokenClaims | null> {
+  return verifyDirectAccessToken(token, config.issuer, config.resource, MCP_MEMORY_SCOPE);
 }

@@ -3,8 +3,8 @@ import { createHash } from 'crypto';
 import { AuthenticatedUser } from '../types/auth';
 import { isOidcEnabled, validateBearerToken } from './oidc.middleware';
 import {
-  getMcpAuthConfig, isDedicatedMcpToken, MCP_SCOPE, McpScopeError,
-  mcpResource, serverOrigin, verifyMcpToken,
+  getMcpAuthConfig, getMcpMemoryAuthConfig, isDedicatedMcpToken, MCP_MEMORY_SCOPE, MCP_SCOPE,
+  McpMemoryAuthConfig, McpScopeError, mcpResource, serverOrigin, verifyMcpMemoryToken, verifyMcpToken,
 } from '../mcp-auth';
 import {
   containsMcpApiKeyMarker, isMcpApiKeysEnabled, mcpApiKeyPublicId, validateMcpApiKey,
@@ -36,6 +36,119 @@ export function requireRole(...roles: string[]) {
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const isMcpPath = (path: string | undefined): boolean => /^\/mcp\/?$/i.test(path || '');
+export const isMcpMemoryPath = (path: string | undefined): boolean => /^\/mcp\/memory\/?$/i.test(path || '');
+
+function logApiKeyRejection(req: Request, publicId: string | null, reason: string): void {
+  authLogger.warn(
+    {
+      route: req.path,
+      method: req.method,
+      userAgent: req.headers['user-agent'],
+      clientIP: req.ip,
+      publicId,
+      reason,
+    },
+    'MCP API key rejected',
+  );
+}
+
+/**
+ * Memory-only MCP endpoint. Accepts only memory-audience direct OIDC access
+ * tokens with the fluxhaus:memory scope, or `memory`-scoped MCP API keys.
+ * Never sessions, cookies, Basic auth, proxy tokens, or userinfo fallback.
+ */
+async function authenticateMcpMemory(req: Request, res: Response, next: NextFunction): Promise<void> {
+  let config: McpMemoryAuthConfig | undefined;
+  try {
+    config = getMcpMemoryAuthConfig();
+  } catch {
+    config = undefined;
+  }
+  // Challenge is built only from configuration, never from request headers.
+  const challenge = config
+    ? `Bearer resource_metadata="${new URL(config.resource).origin}/.well-known/oauth-protected-resource/mcp/memory"`
+    : 'Bearer';
+  const authHeader = req.headers.authorization || '';
+
+  if (containsMcpApiKeyMarker(authHeader)) {
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+    const publicId = mcpApiKeyPublicId(token);
+    const enabled = isMcpApiKeysEnabled();
+    const key = enabled && publicId ? await validateMcpApiKey(token) : null;
+    if (key && key.scope === 'memory') {
+      req.user = {
+        role: 'admin',
+        username: key.owner_username,
+        sub: key.owner_sub,
+        issuer: key.owner_issuer ?? undefined,
+        authMethod: 'mcp_api_key',
+        mcpAccess: 'memory',
+        mcpKeyId: key.id,
+      };
+      authLogger.debug({ publicId, scope: key.scope }, 'MCP memory API key auth success');
+      next();
+      return;
+    }
+    if (key) {
+      logApiKeyRejection(req, publicId, 'scope_not_allowed');
+      res.status(403).json({ message: 'MCP API key scope not allowed on this endpoint' });
+      return;
+    }
+    logApiKeyRejection(req, publicId, !enabled ? 'mcp_api_keys_disabled' : (publicId ? 'invalid_key' : 'malformed_key'));
+    res.setHeader('WWW-Authenticate', challenge);
+    res.status(401).json({ message: 'Unauthorized' });
+    return;
+  }
+
+  // OAuth on the memory endpoint fails closed without valid configuration.
+  if (!config) {
+    res.status(503).json({ message: 'MCP memory authentication not configured' });
+    return;
+  }
+
+  if (authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice(7);
+    let claims;
+    try {
+      claims = await verifyMcpMemoryToken(token, config);
+    } catch (error) {
+      if (error instanceof McpScopeError) {
+        res.setHeader('WWW-Authenticate', `${challenge}, error="insufficient_scope", scope="${MCP_MEMORY_SCOPE}"`);
+        res.status(403).json({ message: 'Insufficient scope' });
+        return;
+      }
+      res.status(503).json({ message: 'MCP memory authentication not configured' });
+      return;
+    }
+    if (claims) {
+      req.user = {
+        role: 'admin',
+        username: claims.preferred_username || claims.name || claims.email || claims.sub,
+        sub: claims.sub,
+        email: claims.email,
+        name: claims.name,
+        issuer: claims.oidcIssuer,
+        authMethod: 'mcp_memory_oauth',
+        mcpAccess: 'memory',
+      };
+      authLogger.debug({ username: req.user.username }, 'MCP memory token auth success');
+      next();
+      return;
+    }
+    authLogger.warn(
+      {
+        route: req.path,
+        method: req.method,
+        userAgent: req.headers['user-agent'],
+        clientIP: req.ip,
+      },
+      'MCP memory bearer token rejected',
+    );
+  }
+
+  res.setHeader('WWW-Authenticate', challenge);
+  res.status(401).json({ message: 'Unauthorized' });
+}
 
 /**
  * Block all state-mutating requests from non-OIDC users (no `sub` claim).
@@ -65,6 +178,11 @@ export async function authMiddleware(
     return;
   }
 
+  if (isMcpMemoryPath(req.path)) {
+    await authenticateMcpMemory(req, res, next);
+    return;
+  }
+
   // MCP HTTP is protected by audience-bound MCP Bearer tokens only. Do not
   // accept browser cookies, sessions, or generic OIDC access tokens on /mcp.
   if (isMcpPath(req.path)) {
@@ -85,6 +203,12 @@ export async function authMiddleware(
       const publicId = mcpApiKeyPublicId(token);
       const enabled = isMcpApiKeysEnabled();
       const key = enabled && publicId ? await validateMcpApiKey(token) : null;
+      if (key && key.scope === 'memory') {
+        // Memory keys are valid only on /mcp/memory.
+        logApiKeyRejection(req, publicId, 'scope_not_allowed');
+        res.status(403).json({ message: 'MCP API key scope not allowed on this endpoint' });
+        return;
+      }
       if (key) {
         req.user = {
           role: 'admin',

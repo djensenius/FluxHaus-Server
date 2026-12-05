@@ -10,10 +10,13 @@ export interface AuthenticatedUser {
    * from one). Undefined for Basic-auth users and legacy sessions.
    */
   issuer?: string;
-  /** Set only when authenticated with a scoped MCP API key on /mcp. */
-  authMethod?: 'mcp_api_key';
-  /** MCP access level granted by the API key scope. */
-  mcpAccess?: 'read' | 'full';
+  /**
+   * Set only for MCP-specific credentials: a scoped MCP API key (on /mcp or
+   * /mcp/memory), or a memory-only OAuth access token (on /mcp/memory).
+   */
+  authMethod?: 'mcp_api_key' | 'mcp_memory_oauth';
+  /** MCP access level granted by the API key scope (or `memory` for memory tokens). */
+  mcpAccess?: 'read' | 'full' | 'memory';
   /** Database id of the MCP API key used. */
   mcpKeyId?: string;
 }
