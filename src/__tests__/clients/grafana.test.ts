@@ -110,6 +110,28 @@ describe('GrafanaClient', () => {
     });
   });
 
+  describe('getAlerts', () => {
+    it('uses the unified alerting Alertmanager endpoint', async () => {
+      const client = new GrafanaClient(mockConfig);
+      const mockAlerts = [{ labels: { alertname: 'HighCPU' }, status: { state: 'active' } }];
+
+      (global.fetch as vi.Mock).mockResolvedValueOnce({
+        ok: true,
+        json: async () => mockAlerts,
+      });
+
+      const result = await client.getAlerts();
+
+      expect(result).toEqual(mockAlerts);
+      expect(global.fetch).toHaveBeenCalledWith(
+        'http://grafana:3000/api/alertmanager/grafana/api/v2/alerts?active=true',
+        expect.objectContaining({
+          headers: expect.objectContaining({ Authorization: `Basic ${credentials}` }),
+        }),
+      );
+    });
+  });
+
   describe('error handling', () => {
     it('throws on non-ok response', async () => {
       const client = new GrafanaClient(mockConfig);
