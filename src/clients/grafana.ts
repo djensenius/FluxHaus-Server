@@ -102,6 +102,7 @@ export class GrafanaClient {
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   async getAlerts(): Promise<any> {
-    return this.request('/api/alerts');
+    // Legacy /api/alerts was removed in Grafana 11; use unified alerting.
+    return this.request('/api/alertmanager/grafana/api/v2/alerts?active=true');
   }
 }
